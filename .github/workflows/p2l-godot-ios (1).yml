@@ -1,0 +1,82 @@
+name: build godot ios addon
+
+# 用途：在 macOS runner 上把 p2l-runtime/godot 交叉编译成 iOS 静态库，
+# 打包成 XCFramework，供 Godot 4 的 GDExtension 使用。
+# 用法：把本文件放到 fork 仓库的 .github/workflows/ 下，在 Actions 页手动 Run workflow，
+#       跑完在 Artifacts 里下载 p2l_godot-ios-xcframework。
+#
+# 本版针对「排队久」做了调整：
+#   1. 用 matrix 同时排 macos-14 和 macos-15，哪个先分到机器哪个先跑，
+#      另一个跑完后手动取消即可（fail-fast: false 保证不会互相拖累）。
+#   2. timeout 放宽到 60 分钟，避免等待/编译被误杀。
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios:
+    name: Build XCFramework (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-14, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Environment info
+        run: |
+          sw_vers || true
+          xcodebuild -version || true
+          uname -m
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: godot -> target
+          key: godot-ios
+
+      - name: Enable staticlib crate type
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("godot/Cargo.toml")
+          s = p.read_text()
+          if "staticlib" not in s:
+              s = s.replace('crate-type = ["cdylib"]', 'crate-type = ["cdylib", "staticlib"]')
+              p.write_text(s)
+          print(p.read_text().split("[features]")[0])
+          PY
+
+      - name: Build device + simulator static libraries
+        working-directory: godot
+        run: |
+          set -euo pipefail
+          cargo build --release --lib --target aarch64-apple-ios
+          cargo build --release --lib --target aarch64-apple-ios-sim
+          ls -la target/aarch64-apple-ios/release/libp2l_godot.a \
+                 target/aarch64-apple-ios-sim/release/libp2l_godot.a
+
+      - name: Create XCFramework
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist
+          xcodebuild -create-xcframework \
+            -library godot/target/aarch64-apple-ios/release/libp2l_godot.a \
+            -library godot/target/aarch64-apple-ios-sim/release/libp2l_godot.a \
+            -output dist/p2l_godot.xcframework
+          echo "--- entry symbol in static lib ---"
+          nm -gU godot/target/aarch64-apple-ios/release/libp2l_godot.a | grep -m1 _gdext_rust_init || echo "WARN: entry symbol not found"
+          echo "--- xcframework layout ---"
+          find dist/p2l_godot.xcframework -maxdepth 3 | sort
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p2l_godot-ios-xcframework-${{ matrix.runner }}
+          path: dist/p2l_godot.xcframework
+          if-no-files-found: error
